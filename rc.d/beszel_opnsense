@@ -1,0 +1,27 @@
+#!/bin/sh
+#
+# PROVIDE: beszel_opnsense
+# REQUIRE: NETWORKING syslogd
+# KEYWORD: shutdown
+#
+# beszel-opnsense: read-only OPNsense security metrics for Beszel.
+# Enable in /etc/rc.conf.d/beszel_opnsense:
+#   beszel_opnsense_enable="YES"
+#   beszel_opnsense_args="--lang en"   # optional collector arguments
+
+. /etc/rc.subr
+
+name=beszel_opnsense
+rcvar=beszel_opnsense_enable
+load_rc_config $name
+
+: ${beszel_opnsense_enable:=NO}
+: ${beszel_opnsense_args:=""}
+
+pidfile=/var/run/${name}.pid
+command=/usr/sbin/daemon
+# -f detaches from the terminal, -r restarts the collector if it exits,
+# -S sends its error messages to syslog.
+command_args="-f -r -R 10 -S -T ${name} -P ${pidfile} -t ${name} /usr/local/bin/python3 -I -B /usr/local/libexec/beszel-opnsense/beszel-opnsense.py ${beszel_opnsense_args}"
+
+run_rc_command "$1"
