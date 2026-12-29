@@ -204,7 +204,7 @@ Ereigniszählungen sind Momentwerte über ein gleitendes Zeitfenster (Standard 1
 | `opnsense_internet_blocked_by_port{port="tcp_443"}` | Abgewehrte Pakete der letzten 24 Stunden nach Protokoll und Ziel-Port, Top 8 |
 | `opnsense_internet_blocked_by_rule{rule="<label>"}` | Abgewehrte Pakete der letzten 24 Stunden je protokollierter Sperrregel |
 
-Die letzten 60 Minuten sind genau. Bei den längeren Summen wird in vollen Stunden gezählt, „24 Stunden“ umfasst also die laufende und die 23 Stunden davor. Beim ersten Start füllt der Collector die Zähler aus den noch vorhandenen Tageslogs. Danach stehen sie in `state.json` (nur Zählwerte, keine Adressen) und werden nach einer Pause aus den Logs ergänzt. Pakete und Verbindungen sind nicht direkt vergleichbar: Ein Versuch erzeugt oft mehrere Pakete.
+Die letzten 60 Minuten sind genau. Bei den längeren Summen wird in vollen Stunden gezählt, „24 Stunden“ umfasst also die laufende und die 23 Stunden davor. Beim ersten Start füllt der Collector die Zähler aus den noch vorhandenen Tageslogs. Danach stehen sie in `state.json` (nur Zählwerte, mit `--show-sources` auch die IP-Adressen durchgelassener Verbindungen) und werden nach einer Pause aus den Logs ergänzt. Pakete und Verbindungen sind nicht direkt vergleichbar: Ein Versuch erzeugt oft mehrere Pakete.
 
 Gesperrte Pakete aus dem Internet enthalten auch Nachzügler bereits geschlossener Verbindungen, die die Standard-Sperrregel als „state violation“ abfängt.
 

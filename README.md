@@ -204,7 +204,7 @@ Event counts are gauges over a sliding window (default 15 minutes), so they do n
 | `opnsense_internet_blocked_by_port{port="tcp_443"}` | Blocked packets of the last 24 hours by protocol and destination port, top 8 |
 | `opnsense_internet_blocked_by_rule{rule="<label>"}` | Blocked packets of the last 24 hours per logged block rule |
 
-The last 60 minutes are exact. The longer sums use full hours, so "24 hours" is the current hour and the 23 before it. On the first start the collector fills the counts from the daily logs still on disk. After that they are kept in `state.json` (counts only, no addresses) and caught up from the logs after a pause. Packets and connections are not directly comparable: one attempt often causes several packets.
+The last 60 minutes are exact. The longer sums use full hours, so "24 hours" is the current hour and the 23 before it. On the first start the collector fills the counts from the daily logs still on disk. After that they are kept in `state.json` (counts only; with `--show-sources` also the IP addresses of let-through connections) and caught up from the logs after a pause. Packets and connections are not directly comparable: one attempt often causes several packets.
 
 Blocked packets from the internet include late packets of connections that were already closed, which the default deny rule catches as "state violation".
 
