@@ -253,6 +253,13 @@ class TallyTests(unittest.TestCase):
         c = self.collector()
         c.read_logs()
         self.assertEqual(c.tally.total, {'blocked': 4, 'passed': 1, 'passed_known': 0})
+        # The last 60 minutes are complete right after a restart, too.
+        c._expire(self.NOW)
+        out = c.render(1, 1, 1, self.NOW)
+        self.assertIn('opnsense_internet_1h{kind="blocked"} 3\n', out)
+        self.assertIn('opnsense_internet_1h{kind="passed"} 1\n', out)
+        c._expire(self.NOW + 3600)
+        self.assertIn('opnsense_internet_1h{kind="blocked"} 0\n', c.render(1, 1, 1, self.NOW + 3600))
         text = (self.dir / 'state.json').read_text()
         for addr in ('8.8.8.8', '9.9.9.9', '10.20.30'):
             self.assertNotIn(addr, text)

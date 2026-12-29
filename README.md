@@ -6,7 +6,7 @@
 
 **Security metrics of your OPNsense firewall as charts in [Beszel](https://beszel.dev): access from the internet, origin by country, blocked packets, logins. Read-only, no extra port, no IP addresses in the metrics file.**
 
-![Version](https://img.shields.io/badge/version-0.2.0-5b8def?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.2.1-5b8def?style=flat-square)
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.9-3776ab?style=flat-square&logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-none%20(stdlib)-3fbfa0?style=flat-square)
 ![OPNsense](https://img.shields.io/badge/OPNsense-26.7-d94f00?style=flat-square)
@@ -15,7 +15,7 @@
 
 <img src="docs/mockup.en.svg" alt="Mockup: four firewall line charts in the Beszel custom metrics style" width="100%">
 
-<sub>Mockup with sample data in the style of the custom charts from PR #2562: 4 of the 14 charts, with the titles and legends the collector writes with <code>--lang en</code> (<code>--lang de</code> for German). Interface and rule names come from your firewall; the ones shown are OPNsense defaults and an example. Requires a Beszel build with custom metrics (see <a href="#2-beszel-agent-with-custom-metrics">section 2</a>).</sub>
+<sub>Mockup with sample data in the style of the custom charts from PR #2562: 4 of the 15 charts, with the titles and legends the collector writes with <code>--lang en</code> (<code>--lang de</code> for German). Interface and rule names come from your firewall; the ones shown are OPNsense defaults and an example. Requires a Beszel build with custom metrics (see <a href="#2-beszel-agent-with-custom-metrics">section 2</a>).</sub>
 
 </div>
 
@@ -68,6 +68,7 @@
 <details>
 <summary><b>Changes per version</b></summary>
 
+- **v0.2.1:** Blocked packets and connections of the last 60 minutes, a chart that shows waves of attacks.
 - **v0.2.0:** Sums for 24 hours, 7 days and since counting began that survive restarts; blocked packets from the internet by country, destination port and rule; known sources counted separately (`--known-alias`).
 - **v0.1.0:** First version.
 
@@ -195,12 +196,12 @@ Event counts are gauges over a sliding window (default 15 minutes), so they do n
 
 | Metric | Meaning |
 |---|---|
-| `opnsense_internet_24h{kind="…"}`, `opnsense_internet_7d`, `opnsense_internet_all` | Blocked packets (`blocked`) and new connections let through from other (`passed`) and known sources (`passed_known`) |
+| `opnsense_internet_1h{kind="…"}`, `opnsense_internet_24h`, `opnsense_internet_7d`, `opnsense_internet_all` | Blocked packets (`blocked`) and new connections let through from other (`passed`) and known sources (`passed_known`) |
 | `opnsense_internet_blocked_by_country{country="US"}` | Blocked packets of the last 24 hours by country, top 10 |
 | `opnsense_internet_blocked_by_port{port="tcp_443"}` | Blocked packets of the last 24 hours by protocol and destination port, top 8 |
 | `opnsense_internet_blocked_by_rule{rule="<label>"}` | Blocked packets of the last 24 hours per logged block rule |
 
-Counting uses full hours, so "24 hours" is the current hour and the 23 before it. On the first start the collector fills the counts from the daily logs still on disk. After that they are kept in `state.json` (counts only, no addresses) and caught up from the logs after a pause. Packets and connections are not directly comparable: one attempt often causes several packets.
+The last 60 minutes are exact. The longer sums use full hours, so "24 hours" is the current hour and the 23 before it. On the first start the collector fills the counts from the daily logs still on disk. After that they are kept in `state.json` (counts only, no addresses) and caught up from the logs after a pause. Packets and connections are not directly comparable: one attempt often causes several packets.
 
 Blocked packets from the internet include late packets of connections that were already closed, which the default deny rule catches as "state violation".
 

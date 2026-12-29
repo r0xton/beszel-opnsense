@@ -29,7 +29,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 
-VERSION = '0.2.0'
+VERSION = '0.2.1'
 
 STATE_DIR = Path('/var/db/beszel-opnsense')
 METRICS_PATH = STATE_DIR / 'metrics.prom'
@@ -85,6 +85,7 @@ TEXT = {
         'rules': ('Firewall – blocked packets per rule', 'Last {w} min, logged block rules'),
         'ports': ('Firewall – blocked from internal networks',
                   'Last {w} min, by destination port: packets from networks behind the firewall that a rule stopped'),
+        'sum_1h': 'Firewall – internet, last 60 minutes',
         'sum_24h': 'Firewall – internet, last 24 hours',
         'sum_7d': 'Firewall – internet, last 7 days',
         'sum_all': 'Firewall – internet, since counting began',
@@ -117,6 +118,7 @@ TEXT = {
         'rules': ('Firewall – Gesperrte Pakete je Regel', 'Letzte {w} Min., protokollierte Sperrregeln'),
         'ports': ('Firewall – Gesperrt aus internen Netzen',
                   'Letzte {w} Min., nach Ziel-Port: Pakete aus Netzen hinter der Firewall, die eine Regel gestoppt hat'),
+        'sum_1h': 'Firewall – Internet, letzte 60 Minuten',
         'sum_24h': 'Firewall – Internet, letzte 24 Stunden',
         'sum_7d': 'Firewall – Internet, letzte 7 Tage',
         'sum_all': 'Firewall – Internet, seit Beginn der Zählung',
@@ -707,6 +709,7 @@ class Collector:
         self.inbound = collections.deque(maxlen=MAX_EVENTS)    # (ts, src, dport)
         self.blocked = collections.deque(maxlen=MAX_EVENTS)    # (ts, zone, rid, portkey|None)
         self.auth = collections.deque(maxlen=MAX_EVENTS)       # (ts, service, ok)
+        self.internet = collections.deque(maxlen=MAX_EVENTS)   # (ts, kind) of the last 60 minutes
         self.interfaces = None
         self.rules, self.rule_alias = {}, {}
         self._sources = {}   # path -> mtime, to reload config.xml/rules.debug
@@ -786,13 +789,18 @@ class Collector:
             return None
         return 'blocked', (ts, zone, self.rule_alias.get(rid), f'{proto}_{dport}' if dport is not None else proto, src)
 
+    def _internet_kind(self, kind, event):
+        """The Tally kind of an event from the internet, None for local traffic."""
+        if kind == 'inbound':
+            return 'passed_known' if any(event[1] in net for net in self.known) else 'passed'
+        return 'blocked' if event[1] == 'internet' else None
+
     def _count(self, kind, event):
         """Add an event from the internet to the hourly sums."""
-        ts = event[0]
-        if kind == 'inbound':
-            known = any(event[1] in net for net in self.known)
-            self.tally.add(ts, 'passed_known' if known else 'passed')
-        elif event[1] == 'internet':
+        ts, name = event[0], self._internet_kind(kind, event)
+        if name in ('passed', 'passed_known'):
+            self.tally.add(ts, name)
+        elif name == 'blocked':
             _, _, rule, port, src = event
             country = country_of(self.reader, src) if self.reader is not None else 'unknown'
             self.tally.add(ts, 'blocked', country=country, port=port, rule=rule)
@@ -851,6 +859,9 @@ class Collector:
             # The first read overlaps with what _start_tally has counted.
             if event[0] > self._counted_until:
                 self._count(kind, event)
+            name = self._internet_kind(kind, event)
+            if name:
+                self.internet.append((event[0], name))
             if kind == 'inbound':
                 self.inbound.append(event)
             else:
@@ -867,6 +878,8 @@ class Collector:
         for q in (self.inbound, self.blocked, self.auth):
             while q and q[0][0] < limit:
                 q.popleft()
+        while self.internet and self.internet[0][0] < now - 3600:
+            self.internet.popleft()
 
     def collect(self, now=None):
         now = time.time() if now is None else now
@@ -913,7 +926,9 @@ class Collector:
         lines += metric('opnsense_blocked_internal_by_port', 'gauge',
                         'Packets from internal networks blocked in the window, by protocol and destination port.',
                         samples or ['opnsense_blocked_internal_by_port{port="none"} 0'])
+        last_hour = collections.Counter(k for _, k in self.internet)
         for name, text, sums in (
+                ('1h', 'in the last 60 minutes', last_hour),
                 ('24h', 'in the last 24 hours', self.tally.sums(now, 24)),
                 ('7d', 'in the last 7 days', self.tally.sums(now, 7 * 24)),
                 ('all', 'since counting began', self.tally.total)):
@@ -960,7 +975,7 @@ class Collector:
                  {**self.countries, 'other': t['other'], 'unknown': t['unknown']}.items())}),
             *(([f'opnsense_internet_{p}'], (t[f'sum_{p}'], t['sum']), None,
                {series_key(f'opnsense_internet_{p}', k): t[f'sum_{k}'] for k in Tally.KINDS})
-              for p in ('24h', '7d', 'all')),
+              for p in ('1h', '24h', '7d', 'all')),
             (['opnsense_internet_blocked_by_country'], t['blocked_countries'], None,
              {series_key('opnsense_internet_blocked_by_country', c): n for c, n in sorted(
                  {**self.countries, 'other': t['other'], 'unknown': t['unknown']}.items())}),

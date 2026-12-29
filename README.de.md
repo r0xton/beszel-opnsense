@@ -6,7 +6,7 @@
 
 **Sicherheitskennzahlen deiner OPNsense-Firewall als Diagramme in [Beszel](https://beszel.dev): Zugriffe aus dem Internet, Herkunft nach Land, gesperrte Pakete, Anmeldungen. Nur lesend, kein zusätzlicher Port, keine IP-Adressen in der Metrikdatei.**
 
-![Version](https://img.shields.io/badge/version-0.2.0-5b8def?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.2.1-5b8def?style=flat-square)
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.9-3776ab?style=flat-square&logo=python&logoColor=white)
 ![Abhängigkeiten](https://img.shields.io/badge/Abh%C3%A4ngigkeiten-keine%20(stdlib)-3fbfa0?style=flat-square)
 ![OPNsense](https://img.shields.io/badge/OPNsense-26.7-d94f00?style=flat-square)
@@ -15,7 +15,7 @@
 
 <img src="docs/mockup.de.svg" alt="Mockup: vier Liniendiagramme der Firewall im Stil der Beszel-Custom-Metrics" width="100%">
 
-<sub>Mockup mit Beispieldaten im Stil der Custom-Diagramme aus PR #2562: 4 der 14 Diagramme, mit den Titeln und Legenden, die der Collector mit <code>--lang de</code> schreibt. Schnittstellen- und Regelnamen stammen aus deiner Firewall; gezeigt sind OPNsense-Standardnamen und ein Beispiel. Setzt einen Beszel-Build mit Custom Metrics voraus (siehe <a href="#2-beszel-agent-mit-custom-metrics">Abschnitt 2</a>).</sub>
+<sub>Mockup mit Beispieldaten im Stil der Custom-Diagramme aus PR #2562: 4 der 15 Diagramme, mit den Titeln und Legenden, die der Collector mit <code>--lang de</code> schreibt. Schnittstellen- und Regelnamen stammen aus deiner Firewall; gezeigt sind OPNsense-Standardnamen und ein Beispiel. Setzt einen Beszel-Build mit Custom Metrics voraus (siehe <a href="#2-beszel-agent-mit-custom-metrics">Abschnitt 2</a>).</sub>
 
 </div>
 
@@ -68,6 +68,7 @@
 <details>
 <summary><b>Änderungen je Version</b></summary>
 
+- **v0.2.1:** Abgewehrte Pakete und Verbindungen der letzten 60 Minuten, als Diagramm, das Angriffswellen zeigt.
 - **v0.2.0:** Summen für 24 Stunden, 7 Tage und seit Beginn der Zählung, die Neustarts überstehen; abgewehrte Pakete aus dem Internet nach Land, Ziel-Port und Regel; bekannte Quellen getrennt (`--known-alias`).
 - **v0.1.0:** Erste Version.
 
@@ -195,12 +196,12 @@ Ereigniszählungen sind Momentwerte über ein gleitendes Zeitfenster (Standard 1
 
 | Kennzahl | Bedeutung |
 |---|---|
-| `opnsense_internet_24h{kind="…"}`, `opnsense_internet_7d`, `opnsense_internet_all` | Abgewehrte Pakete (`blocked`) und neue durchgelassene Verbindungen von fremden (`passed`) und bekannten Quellen (`passed_known`) |
+| `opnsense_internet_1h{kind="…"}`, `opnsense_internet_24h`, `opnsense_internet_7d`, `opnsense_internet_all` | Abgewehrte Pakete (`blocked`) und neue durchgelassene Verbindungen von fremden (`passed`) und bekannten Quellen (`passed_known`) |
 | `opnsense_internet_blocked_by_country{country="US"}` | Abgewehrte Pakete der letzten 24 Stunden nach Land, Top 10 |
 | `opnsense_internet_blocked_by_port{port="tcp_443"}` | Abgewehrte Pakete der letzten 24 Stunden nach Protokoll und Ziel-Port, Top 8 |
 | `opnsense_internet_blocked_by_rule{rule="<label>"}` | Abgewehrte Pakete der letzten 24 Stunden je protokollierter Sperrregel |
 
-Gezählt wird in vollen Stunden, „24 Stunden“ umfasst also die laufende und die 23 Stunden davor. Beim ersten Start füllt der Collector die Zähler aus den noch vorhandenen Tageslogs. Danach stehen sie in `state.json` (nur Zählwerte, keine Adressen) und werden nach einer Pause aus den Logs ergänzt. Pakete und Verbindungen sind nicht direkt vergleichbar: Ein Versuch erzeugt oft mehrere Pakete.
+Die letzten 60 Minuten sind genau. Bei den längeren Summen wird in vollen Stunden gezählt, „24 Stunden“ umfasst also die laufende und die 23 Stunden davor. Beim ersten Start füllt der Collector die Zähler aus den noch vorhandenen Tageslogs. Danach stehen sie in `state.json` (nur Zählwerte, keine Adressen) und werden nach einer Pause aus den Logs ergänzt. Pakete und Verbindungen sind nicht direkt vergleichbar: Ein Versuch erzeugt oft mehrere Pakete.
 
 Gesperrte Pakete aus dem Internet enthalten auch Nachzügler bereits geschlossener Verbindungen, die die Standard-Sperrregel als „state violation“ abfängt.
 
