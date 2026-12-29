@@ -4,13 +4,13 @@
 
 # 🧱 Beszel OPNsense Collector
 
-**Sicherheitskennzahlen deiner OPNsense-Firewall als Diagramme in [Beszel](https://beszel.dev): Zugriffe aus dem Internet, Herkunft nach Land, gesperrte Pakete, Anmeldungen. Nur lesend, kein zusätzlicher Port, keine IP-Adressen in der Metrikdatei.**
+**Sicherheitskennzahlen deiner OPNsense-Firewall als Diagramme in [Beszel](https://beszel.dev): Zugriffe aus dem Internet, Herkunft nach Land, gesperrte Pakete, Anmeldungen. Nur lesend, kein zusätzlicher Port, IP-Adressen nur auf Wunsch.**
 
-![Version](https://img.shields.io/badge/version-0.2.1-5b8def?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.3.0-5b8def?style=flat-square)
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.9-3776ab?style=flat-square&logo=python&logoColor=white)
 ![Abhängigkeiten](https://img.shields.io/badge/Abh%C3%A4ngigkeiten-keine%20(stdlib)-3fbfa0?style=flat-square)
 ![OPNsense](https://img.shields.io/badge/OPNsense-26.7-d94f00?style=flat-square)
-![Tests](https://img.shields.io/badge/Tests-17%20bestanden-3fbf7f?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-18%20bestanden-3fbf7f?style=flat-square)
 ![Beszel](https://img.shields.io/badge/Beszel-Custom%20Metrics%20(PR%20%232562)-e0a33a?style=flat-square)
 
 <img src="docs/mockup.de.svg" alt="Mockup: vier Liniendiagramme der Firewall im Stil der Beszel-Custom-Metrics" width="100%">
@@ -62,12 +62,13 @@
 > [!NOTE]
 > Stand 13.12.2026: stabile Beszel-Version 0.21.2. Der Custom-Metrics-PR [henrygd/beszel#2562](https://github.com/henrygd/beszel/pull/2562) ist noch offen. Kennzahlen lassen sich schon erfassen; **für Diagramme braucht es einen passenden Agent UND Hub.** Dieses Paket enthält keine Beszel-Programme.
 
-- 17 Python-Tests mit simulierten Daten; ein 18. vergleicht den GeoIP-Leser auf der echten Datenbank mit der Bibliothek `maxminddb` (`TEST_MMDB` setzen).
+- 18 Python-Tests mit simulierten Daten; ein 19. vergleicht den GeoIP-Leser auf der echten Datenbank mit der Bibliothek `maxminddb` (`TEST_MMDB` setzen).
 - Durchgängig getestet am 13.12.2026 auf OPNsense 26.7.11p1 (FreeBSD 15.1, Python 3.13): Collector → für FreeBSD kompilierter Agent aus PR #2562 (Commit 9e25d0f) → Hub aus demselben Build.
 
 <details>
 <summary><b>Änderungen je Version</b></summary>
 
+- **v0.3.0:** Auf Wunsch die Quell-IPs der durchgelassenen Verbindungen (`--show-sources`).
 - **v0.2.1:** Abgewehrte Pakete und Verbindungen der letzten 60 Minuten, als Diagramm, das Angriffswellen zeigt.
 - **v0.2.0:** Summen für 24 Stunden, 7 Tage und seit Beginn der Zählung, die Neustarts überstehen; abgewehrte Pakete aus dem Internet nach Land, Ziel-Port und Regel; bekannte Quellen getrennt (`--known-alias`).
 - **v0.1.0:** Erste Version.
@@ -125,6 +126,7 @@ Optionen gehören nach `beszel_opnsense_args` in `/etc/rc.conf.d/beszel_opnsense
 | `--interval N` | `30` | Sekunden zwischen zwei Durchläufen |
 | `--known-alias NAME` | – | OPNsense-Alias, dessen Adressen als bekannte Quellen zählen, z. B. der eigene Anschluss; mehrfach möglich |
 | `--state PFAD` | `/var/db/beszel-opnsense/state.json` | Datei mit den Stundenzählern für die Summen |
+| `--show-sources` | aus | IP-Adressen der durchgelassenen Verbindungen anzeigen (letzte 7 Tage, ohne bekannte Quellen). Sie stehen dann in der Metrikdatei, der Zählerdatei und im Beszel-Hub |
 
 Einmal von Hand, ohne Dienst: `python3 -I -B /usr/local/libexec/beszel-opnsense/beszel-opnsense.py --once --output /tmp/m.prom --agent-config /tmp/a.yml`. Fehler landen im Systemlog (Kennung `beszel_opnsense`).
 
@@ -197,6 +199,7 @@ Ereigniszählungen sind Momentwerte über ein gleitendes Zeitfenster (Standard 1
 | Kennzahl | Bedeutung |
 |---|---|
 | `opnsense_internet_1h{kind="…"}`, `opnsense_internet_24h`, `opnsense_internet_7d`, `opnsense_internet_all` | Abgewehrte Pakete (`blocked`) und neue durchgelassene Verbindungen von fremden (`passed`) und bekannten Quellen (`passed_known`) |
+| `opnsense_internet_passed_by_source{source="…"}` | Nur mit `--show-sources`: durchgelassene Verbindungen der letzten 7 Tage nach Quell-IP, Top 15, ohne bekannte Quellen |
 | `opnsense_internet_blocked_by_country{country="US"}` | Abgewehrte Pakete der letzten 24 Stunden nach Land, Top 10 |
 | `opnsense_internet_blocked_by_port{port="tcp_443"}` | Abgewehrte Pakete der letzten 24 Stunden nach Protokoll und Ziel-Port, Top 8 |
 | `opnsense_internet_blocked_by_rule{rule="<label>"}` | Abgewehrte Pakete der letzten 24 Stunden je protokollierter Sperrregel |
@@ -208,7 +211,7 @@ Gesperrte Pakete aus dem Internet enthalten auch Nachzügler bereits geschlossen
 ## 6. Sicherheit
 
 - **Nur lesend:** Der Collector ruft `/sbin/pfctl -si` und `-ss` mit festen Pfaden, minimaler Umgebung und 10 Sekunden Zeitlimit auf, nie über eine Shell. Er liest die Logs, `/tmp/rules.debug` und `/conf/config.xml`. Er ändert nichts und baut keine Netzverbindung auf.
-- **Keine Adressen oder Namen in der Ausgabe:** Die Metrikdatei enthält nur Zählwerte. Labels sind auf geprüfte Werte beschränkt: Regel-Labels, Schnittstellennamen aus der Konfiguration, Protokoll/Port, feste Dienstnamen, ISO-Ländercodes.
+- **Keine Adressen oder Namen in der Ausgabe:** Die Metrikdatei enthält nur Zählwerte; IP-Adressen durchgelassener Verbindungen kommen nur mit `--show-sources` dazu. Labels sind auf geprüfte Werte beschränkt: Regel-Labels, Schnittstellennamen aus der Konfiguration, Protokoll/Port, feste Dienstnamen, ISO-Ländercodes.
 - **Logs als nicht vertrauenswürdige Eingabe:** Logzeilen können Werte enthalten, die ein Angreifer beeinflusst. Felder werden streng geprüft (IP-Adressen mit `ipaddress`, Ports als Zahlen bis 65535, Namen gegen feste Muster); alles andere wird verworfen.
 - **Begrenzte Ressourcen:** höchstens 32 MiB je Log und Durchlauf (darüber hinaus wird übersprungen und in `opnsense_log_skipped_bytes_total` gezählt), Zeilen bis 4 KiB, höchstens 200.000 Ereignisse je Art im Zeitfenster, höchstens 24 Sperrregeln.
 - **Atomare Ausgabe, root gehörend:** Dateien werden als temporäre Datei geschrieben und umbenannt, Rechte 0644, in `/var/db/beszel-opnsense` (root, 0755). Der Agent bekommt nur Leserechte.

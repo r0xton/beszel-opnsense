@@ -264,6 +264,19 @@ class TallyTests(unittest.TestCase):
         for addr in ('8.8.8.8', '9.9.9.9', '10.20.30'):
             self.assertNotIn(addr, text)
 
+    def test_show_sources(self):
+        c = self.collector()
+        c.show_sources = True
+        c.read_logs()
+        c.save_state(force=True)
+        self.assertIn('opnsense_internet_passed_by_source{source="9.9.9.9"} 1\n', c.render(1, 1, 1, self.NOW))
+        self.assertIn('"opnsense_internet_passed_by_source_9_9_9_9": "9.9.9.9"', c.agent_config())
+        self.assertEqual((self.dir / 'state.json').stat().st_mode & 0o777, 0o600)
+        c = self.collector()    # switched off again: the saved addresses are dropped
+        c.read_logs()
+        self.assertNotIn('9.9.9.9', c.tally.dump() + c.render(1, 1, 1, self.NOW) + c.agent_config())
+        self.assertEqual(c.tally.total['passed'], 1)
+
     def test_known_sources(self):
         c = self.collector()
         c.known = [ipaddress.ip_network('9.9.9.0/24')]

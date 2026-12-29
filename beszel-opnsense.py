@@ -10,7 +10,8 @@ countries) up to date.
 Hourly counts are kept in a state file, so the 24 h, 7 day and overall sums survive
 restarts; on the first start they are filled from the daily logs still on disk.
 
-Only counts are written: no IP addresses, no user names. The collector never
+Only counts are written: no user names, and no IP addresses unless --show-sources
+asks for the addresses of connections that were let through. The collector never
 changes the firewall and opens no network connection.
 """
 import argparse
@@ -29,7 +30,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 
-VERSION = '0.2.1'
+VERSION = '0.3.0'
 
 STATE_DIR = Path('/var/db/beszel-opnsense')
 METRICS_PATH = STATE_DIR / 'metrics.prom'
@@ -51,6 +52,7 @@ MAX_EVENTS = 200_000     # per event kind kept in the window
 MAX_RULES = 24           # block rules charted
 GEOIP_TOP = 10
 PORT_TOP = 8
+SOURCE_TOP = 15
 PFCTL_TIMEOUT = 10
 HOURS_KEPT = 7 * 24      # hourly buckets kept for the sums
 MAX_KEYS = 256           # countries/ports/rules per hourly bucket; the rest is "other"
@@ -92,6 +94,9 @@ TEXT = {
         'sum': 'Sums: blocked packets and new connections let through (packets and connections are not directly comparable)',
         'sum_blocked': 'Blocked packets', 'sum_passed': 'Let through: other sources',
         'sum_passed_known': 'Let through: known sources',
+        'sources': ('Firewall – let through: other source IPs',
+                    'New connections of the last 7 days, top {s}, without known sources. IP Geolocation by DB-IP (CC BY 4.0)'),
+        'other_sources': 'Other IPs',
         'blocked_countries': ('Firewall – blocked from the internet by country',
                               'Packets of the last 24 hours, top {n}. IP Geolocation by DB-IP (CC BY 4.0)'),
         'blocked_ports': ('Firewall – blocked from the internet by port', 'Packets of the last 24 hours, by destination port'),
@@ -125,6 +130,9 @@ TEXT = {
         'sum': 'Summen: abgewehrte Pakete und durchgelassene neue Verbindungen (Pakete und Verbindungen sind nicht direkt vergleichbar)',
         'sum_blocked': 'Abgewehrte Pakete', 'sum_passed': 'Durchgelassen: fremde Quellen',
         'sum_passed_known': 'Durchgelassen: bekannte Quellen',
+        'sources': ('Firewall – Durchgelassen: fremde Quell-IPs',
+                    'Neue Verbindungen der letzten 7 Tage, Top {s}, ohne bekannte Quellen. IP Geolocation by DB-IP (CC BY 4.0)'),
+        'other_sources': 'Andere IPs',
         'blocked_countries': ('Firewall – Abgewehrt aus dem Internet nach Land',
                               'Pakete der letzten 24 Stunden, Top {n}. IP Geolocation by DB-IP (CC BY 4.0)'),
         'blocked_ports': ('Firewall – Abgewehrt aus dem Internet nach Ziel-Port', 'Pakete der letzten 24 Stunden'),
@@ -365,7 +373,7 @@ def parse_time(text):
         return None
 
 
-def publish(path, data):
+def publish(path, data, mode=0o644):
     """Atomically replace path (in a root-owned directory) with data, mode 0644."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
     temp = None
@@ -374,7 +382,7 @@ def publish(path, data):
                                          prefix='.tmp-', delete=False) as f:
             temp = Path(f.name)
             f.write(data)
-            os.fchmod(f.fileno(), 0o644)
+            os.fchmod(f.fileno(), mode)
         os.replace(temp, path)
         temp = None
     finally:
@@ -599,7 +607,7 @@ class Tally:
     """Hourly counts of internet traffic and overall totals, kept across restarts."""
 
     KINDS = ('blocked', 'passed', 'passed_known')
-    GROUPS = ('country', 'port', 'rule')     # blocked packets only
+    GROUPS = ('country', 'port', 'rule', 'source')   # source: let through, the others: blocked
 
     def __init__(self):
         self.until = 0.0     # newest log time counted so far
@@ -662,7 +670,9 @@ class Tally:
                 for g in cls.GROUPS:
                     if g in b:
                         # Keys end up as metric labels: accept only what add() can have written.
-                        bucket[g] = {k: count(n) for k, n in b[g].items() if re.fullmatch(r'[A-Za-z0-9_-]{1,40}', k)}
+                        bucket[g] = {k: count(n) for k, n in b[g].items()
+                                     if (k == 'other' or parse_ip(k) is not None if g == 'source'
+                                         else re.fullmatch(r'[A-Za-z0-9_-]{1,40}', k))}
                 tally.hours[int(hour)] = bucket
         except (KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f'damaged state file: {exc!r}') from exc
@@ -699,7 +709,8 @@ def top(counts, limit):
 # --- collector ---------------------------------------------------------------
 
 class Collector:
-    def __init__(self, lang='de', window=WINDOW, geoip_path=GEOIP_DB, known=(), state_path=None):
+    def __init__(self, lang='de', window=WINDOW, geoip_path=GEOIP_DB, known=(), state_path=None,
+                 show_sources=False):
         self.lang = lang
         self.t = TEXT[lang]
         self.window = window
@@ -720,6 +731,7 @@ class Collector:
         self.known = []
         self._known_read = None
         self.state_path = state_path
+        self.show_sources = show_sources
         self.tally = None        # loaded with the first logs
         self._counted_until = 0.0
         self._state_saved = None
@@ -799,7 +811,8 @@ class Collector:
         """Add an event from the internet to the hourly sums."""
         ts, name = event[0], self._internet_kind(kind, event)
         if name in ('passed', 'passed_known'):
-            self.tally.add(ts, name)
+            show = self.show_sources and name == 'passed'
+            self.tally.add(ts, name, source=str(event[1]) if show else None)
         elif name == 'blocked':
             _, _, rule, port, src = event
             country = country_of(self.reader, src) if self.reader is not None else 'unknown'
@@ -815,6 +828,9 @@ class Collector:
                 pass
             except (OSError, ValueError) as exc:
                 print(f'Sums start again from the logs: {exc}', file=sys.stderr)
+        if not self.show_sources:
+            for bucket in self.tally.hours.values():
+                bucket.pop('source', None)
         since = self.tally.until
         # The daily files, plus latest.log in case it is not a link to one of them.
         files = {}
@@ -845,7 +861,7 @@ class Collector:
         if self.read_only or self.state_path is None or self.tally is None:
             return
         if force or self._state_saved is None or now - self._state_saved >= STATE_INTERVAL:
-            publish(self.state_path, self.tally.dump())
+            publish(self.state_path, self.tally.dump(), 0o600)
             self._state_saved = now
 
     def read_logs(self):
@@ -943,6 +959,12 @@ class Collector:
                 name = f'opnsense_internet_blocked_by_{group}'
                 lines += metric(name, 'gauge', f'Blocked packets from public addresses in the last 24 hours, by {group}.',
                                 [f'{name}{{{group}="{k}"}} {n}' for k, n in counts.items()])
+        if self.show_sources:
+            counts = top(self.tally.group(now, 7 * 24, 'source'), SOURCE_TOP)
+            if counts:
+                lines += metric('opnsense_internet_passed_by_source', 'gauge',
+                                'New connections let through in the last 7 days, by source address, without known sources.',
+                                [f'opnsense_internet_passed_by_source{{source="{ip}"}} {n}' for ip, n in counts.items()])
         auth = collections.Counter((s, ok) for _, s, ok in self.auth)
         lines += metric('opnsense_auth', 'gauge', 'Logins in the window by service and result.',
                         [f'opnsense_auth{{service="{s}",result="{"ok" if ok else "failed"}"}} {auth.get((s, ok), 0)}'
@@ -958,6 +980,14 @@ class Collector:
         return '\n'.join(lines) + '\n'
 
     # --- agent config --------------------------------------------------------
+
+    def source_names(self):
+        """Legend names of the addresses counted in the last 7 days: "192.0.2.1 (DE)"."""
+        names = {'other': self.t['other_sources']}
+        for ip in {ip for b in self.tally.hours.values() for ip in b.get('source', {})} - {'other'}:
+            country = country_of(self.reader, ip) if self.reader is not None else 'unknown'
+            names[ip] = ip if country == 'unknown' else f'{ip} ({country})'
+        return {series_key('opnsense_internet_passed_by_source', ip): n for ip, n in sorted(names.items())}
 
     def agent_config(self, metrics_path=METRICS_PATH):
         t, w = self.t, self.window // 60
@@ -976,6 +1006,8 @@ class Collector:
             *(([f'opnsense_internet_{p}'], (t[f'sum_{p}'], t['sum']), None,
                {series_key(f'opnsense_internet_{p}', k): t[f'sum_{k}'] for k in Tally.KINDS})
               for p in ('1h', '24h', '7d', 'all')),
+            *([(['opnsense_internet_passed_by_source'], t['sources'], None, self.source_names())]
+              if self.show_sources else []),
             (['opnsense_internet_blocked_by_country'], t['blocked_countries'], None,
              {series_key('opnsense_internet_blocked_by_country', c): n for c, n in sorted(
                  {**self.countries, 'other': t['other'], 'unknown': t['unknown']}.items())}),
@@ -1006,7 +1038,7 @@ class Collector:
             if counters:
                 out.append(f'      counters: {counters}')
             out += ['      chart:', f'        title: {q(title)}',
-                    f'        description: {q(description.format(w=w, n=GEOIP_TOP))}']
+                    f'        description: {q(description.format(w=w, n=GEOIP_TOP, s=SOURCE_TOP))}']
             if display:
                 out.append('      display_names:')
                 out += [f'        {q(k)}: {q(v)}' for k, v in display.items()]
@@ -1077,7 +1109,8 @@ def check_geoip(path):
 
 
 def daemon(args):
-    collector = Collector(args.lang, args.window * 60, args.geoip_db, args.known_alias, args.state)
+    collector = Collector(args.lang, args.window * 60, args.geoip_db, args.known_alias, args.state,
+                          args.show_sources)
     collector.read_only = args.once
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
@@ -1118,6 +1151,8 @@ def main(argv=None):
     parser.add_argument('--state', type=Path, default=STATE_PATH, help='File that keeps the sums across restarts')
     parser.add_argument('--known-alias', action='append', default=[], metavar='ALIAS',
                         help='OPNsense alias whose addresses count as known sources (repeatable)')
+    parser.add_argument('--show-sources', action='store_true',
+                        help='Write the IP addresses of let-through connections (not the known sources) to the metrics')
     parser.add_argument('--lang', choices=sorted(TEXT), default='en', help='Language of chart titles and names')
     parser.add_argument('--window', type=int, default=WINDOW // 60, help='Window for event counts, minutes')
     parser.add_argument('--interval', type=int, default=INTERVAL, help='Seconds between cycles')

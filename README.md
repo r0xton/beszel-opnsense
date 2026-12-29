@@ -4,13 +4,13 @@
 
 # 🧱 Beszel OPNsense Collector
 
-**Security metrics of your OPNsense firewall as charts in [Beszel](https://beszel.dev): access from the internet, origin by country, blocked packets, logins. Read-only, no extra port, no IP addresses in the metrics file.**
+**Security metrics of your OPNsense firewall as charts in [Beszel](https://beszel.dev): access from the internet, origin by country, blocked packets, logins. Read-only, no extra port, IP addresses only on request.**
 
-![Version](https://img.shields.io/badge/version-0.2.1-5b8def?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.3.0-5b8def?style=flat-square)
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.9-3776ab?style=flat-square&logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-none%20(stdlib)-3fbfa0?style=flat-square)
 ![OPNsense](https://img.shields.io/badge/OPNsense-26.7-d94f00?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-17%20passed-3fbf7f?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-18%20passed-3fbf7f?style=flat-square)
 ![Beszel](https://img.shields.io/badge/Beszel-Custom%20Metrics%20(PR%20%232562)-e0a33a?style=flat-square)
 
 <img src="docs/mockup.en.svg" alt="Mockup: four firewall line charts in the Beszel custom metrics style" width="100%">
@@ -62,12 +62,13 @@
 > [!NOTE]
 > As of 2026-12-13: stable Beszel version 0.21.2. The custom metrics PR [henrygd/beszel#2562](https://github.com/henrygd/beszel/pull/2562) is still open. Metrics can already be collected; **charts require a compatible agent AND hub.** This package contains no Beszel binaries.
 
-- 17 Python tests with simulated data; an 18th compares the GeoIP reader with the `maxminddb` library on the real database (set `TEST_MMDB`).
+- 18 Python tests with simulated data; a 19th compares the GeoIP reader with the `maxminddb` library on the real database (set `TEST_MMDB`).
 - Tested end-to-end on 2026-12-13 on OPNsense 26.7.11p1 (FreeBSD 15.1, Python 3.13): collector → agent of PR #2562 (commit 9e25d0f) compiled for FreeBSD → hub of the same build.
 
 <details>
 <summary><b>Changes per version</b></summary>
 
+- **v0.3.0:** Source IPs of let-through connections on request (`--show-sources`).
 - **v0.2.1:** Blocked packets and connections of the last 60 minutes, a chart that shows waves of attacks.
 - **v0.2.0:** Sums for 24 hours, 7 days and since counting began that survive restarts; blocked packets from the internet by country, destination port and rule; known sources counted separately (`--known-alias`).
 - **v0.1.0:** First version.
@@ -125,6 +126,7 @@ Options go into `beszel_opnsense_args` in `/etc/rc.conf.d/beszel_opnsense`:
 | `--interval N` | `30` | Seconds between cycles |
 | `--known-alias NAME` | – | OPNsense alias whose addresses count as known sources, e.g. your own connection; repeatable |
 | `--state PATH` | `/var/db/beszel-opnsense/state.json` | File with the hourly counts behind the sums |
+| `--show-sources` | off | Show the IP addresses of let-through connections (last 7 days, without known sources). They are then stored in the metrics file, the state file and the Beszel hub |
 
 Run once by hand, without the service: `python3 -I -B /usr/local/libexec/beszel-opnsense/beszel-opnsense.py --once --output /tmp/m.prom --agent-config /tmp/a.yml`. Errors go to the system log (tag `beszel_opnsense`).
 
@@ -197,6 +199,7 @@ Event counts are gauges over a sliding window (default 15 minutes), so they do n
 | Metric | Meaning |
 |---|---|
 | `opnsense_internet_1h{kind="…"}`, `opnsense_internet_24h`, `opnsense_internet_7d`, `opnsense_internet_all` | Blocked packets (`blocked`) and new connections let through from other (`passed`) and known sources (`passed_known`) |
+| `opnsense_internet_passed_by_source{source="…"}` | Only with `--show-sources`: connections let through in the last 7 days by source IP, top 15, without known sources |
 | `opnsense_internet_blocked_by_country{country="US"}` | Blocked packets of the last 24 hours by country, top 10 |
 | `opnsense_internet_blocked_by_port{port="tcp_443"}` | Blocked packets of the last 24 hours by protocol and destination port, top 8 |
 | `opnsense_internet_blocked_by_rule{rule="<label>"}` | Blocked packets of the last 24 hours per logged block rule |
@@ -208,7 +211,7 @@ Blocked packets from the internet include late packets of connections that were 
 ## 6. Security
 
 - **Read-only:** the collector runs `/sbin/pfctl -si` and `-ss` with fixed paths, a minimal environment and a 10-second timeout, never through a shell. It reads the logs, `/tmp/rules.debug` and `/conf/config.xml`. It changes nothing and opens no network connection.
-- **No addresses or names in the output:** the metrics file contains counts only. Labels are limited to validated values: rule labels, interface names from the configuration, protocol/port, fixed service names, ISO country codes.
+- **No addresses or names in the output:** the metrics file contains counts only; IP addresses of let-through connections are added only if you set `--show-sources`. Labels are limited to validated values: rule labels, interface names from the configuration, protocol/port, fixed service names, ISO country codes.
 - **Untrusted log content:** log lines may contain values an attacker influences. Fields are parsed strictly (IP addresses with `ipaddress`, ports as numbers up to 65535, names against fixed patterns); everything else is dropped.
 - **Bounded resources:** at most 32 MiB per log and cycle (anything beyond is skipped and counted in `opnsense_log_skipped_bytes_total`), lines up to 4 KiB, at most 200,000 events per kind in the window, at most 24 block rules.
 - **Atomic, root-owned output:** files are written to a temporary file and renamed, mode 0644, in `/var/db/beszel-opnsense` (root, 0755). The agent gets read access only.
