@@ -6,16 +6,16 @@
 
 **Sicherheitskennzahlen deiner OPNsense-Firewall als Diagramme in [Beszel](https://beszel.dev): Zugriffe aus dem Internet, Herkunft nach Land, gesperrte Pakete, Anmeldungen. Nur lesend, kein zusätzlicher Port, keine IP-Adressen in der Metrikdatei.**
 
-![Version](https://img.shields.io/badge/version-0.1.0-5b8def?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.2.0-5b8def?style=flat-square)
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.9-3776ab?style=flat-square&logo=python&logoColor=white)
 ![Abhängigkeiten](https://img.shields.io/badge/Abh%C3%A4ngigkeiten-keine%20(stdlib)-3fbfa0?style=flat-square)
 ![OPNsense](https://img.shields.io/badge/OPNsense-26.7-d94f00?style=flat-square)
-![Tests](https://img.shields.io/badge/Tests-12%20bestanden-3fbf7f?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-17%20bestanden-3fbf7f?style=flat-square)
 ![Beszel](https://img.shields.io/badge/Beszel-Custom%20Metrics%20(PR%20%232562)-e0a33a?style=flat-square)
 
 <img src="docs/mockup.de.svg" alt="Mockup: vier Liniendiagramme der Firewall im Stil der Beszel-Custom-Metrics" width="100%">
 
-<sub>Mockup mit Beispieldaten im Stil der Custom-Diagramme aus PR #2562: 4 der 8 Diagramme, mit den Titeln und Legenden, die der Collector mit <code>--lang de</code> schreibt. Schnittstellen- und Regelnamen stammen aus deiner Firewall; gezeigt sind OPNsense-Standardnamen und ein Beispiel. Setzt einen Beszel-Build mit Custom Metrics voraus (siehe <a href="#2-beszel-agent-mit-custom-metrics">Abschnitt 2</a>).</sub>
+<sub>Mockup mit Beispieldaten im Stil der Custom-Diagramme aus PR #2562: 4 der 14 Diagramme, mit den Titeln und Legenden, die der Collector mit <code>--lang de</code> schreibt. Schnittstellen- und Regelnamen stammen aus deiner Firewall; gezeigt sind OPNsense-Standardnamen und ein Beispiel. Setzt einen Beszel-Build mit Custom Metrics voraus (siehe <a href="#2-beszel-agent-mit-custom-metrics">Abschnitt 2</a>).</sub>
 
 </div>
 
@@ -62,12 +62,13 @@
 > [!NOTE]
 > Stand 13.12.2026: stabile Beszel-Version 0.21.2. Der Custom-Metrics-PR [henrygd/beszel#2562](https://github.com/henrygd/beszel/pull/2562) ist noch offen. Kennzahlen lassen sich schon erfassen; **für Diagramme braucht es einen passenden Agent UND Hub.** Dieses Paket enthält keine Beszel-Programme.
 
-- 12 Python-Tests mit simulierten Daten bestehen unter Python 3.9 und 3.13; ein 13. vergleicht den GeoIP-Leser auf der echten Datenbank mit der Bibliothek `maxminddb` (`TEST_MMDB` setzen).
+- 17 Python-Tests mit simulierten Daten; ein 18. vergleicht den GeoIP-Leser auf der echten Datenbank mit der Bibliothek `maxminddb` (`TEST_MMDB` setzen).
 - Durchgängig getestet am 13.12.2026 auf OPNsense 26.7.11p1 (FreeBSD 15.1, Python 3.13): Collector → für FreeBSD kompilierter Agent aus PR #2562 (Commit 9e25d0f) → Hub aus demselben Build.
 
 <details>
 <summary><b>Änderungen je Version</b></summary>
 
+- **v0.2.0:** Summen für 24 Stunden, 7 Tage und seit Beginn der Zählung, die Neustarts überstehen; abgewehrte Pakete aus dem Internet nach Land, Ziel-Port und Regel; bekannte Quellen getrennt (`--known-alias`).
 - **v0.1.0:** Erste Version.
 
 </details>
@@ -121,6 +122,8 @@ Optionen gehören nach `beszel_opnsense_args` in `/etc/rc.conf.d/beszel_opnsense
 | `--lang en\|de` | `en` | Sprache der Diagrammtitel und Legenden |
 | `--window N` | `15` | Zeitfenster für Ereigniszählungen, Minuten |
 | `--interval N` | `30` | Sekunden zwischen zwei Durchläufen |
+| `--known-alias NAME` | – | OPNsense-Alias, dessen Adressen als bekannte Quellen zählen, z. B. der eigene Anschluss; mehrfach möglich |
+| `--state PFAD` | `/var/db/beszel-opnsense/state.json` | Datei mit den Stundenzählern für die Summen |
 
 Einmal von Hand, ohne Dienst: `python3 -I -B /usr/local/libexec/beszel-opnsense/beszel-opnsense.py --once --output /tmp/m.prom --agent-config /tmp/a.yml`. Fehler landen im Systemlog (Kennung `beszel_opnsense`).
 
@@ -187,6 +190,17 @@ Ereigniszählungen sind Momentwerte über ein gleitendes Zeitfenster (Standard 1
 | `opnsense_pf_states` | Aktuelle Einträge der pf-Zustandstabelle |
 | `opnsense_pf_state_mismatch_total` | Pakete, die zu keiner Verbindung passten (als Zuwachs je Intervall dargestellt) |
 | `opnsense_log_skipped_bytes_total` | Vom Flutschutz übersprungene Log-Bytes (siehe [Abschnitt 6](#6-sicherheit)) |
+
+**Summen (ab v0.2.0)**, nur Verkehr von öffentlichen Adressen auf der WAN-Seite:
+
+| Kennzahl | Bedeutung |
+|---|---|
+| `opnsense_internet_24h{kind="…"}`, `opnsense_internet_7d`, `opnsense_internet_all` | Abgewehrte Pakete (`blocked`) und neue durchgelassene Verbindungen von fremden (`passed`) und bekannten Quellen (`passed_known`) |
+| `opnsense_internet_blocked_by_country{country="US"}` | Abgewehrte Pakete der letzten 24 Stunden nach Land, Top 10 |
+| `opnsense_internet_blocked_by_port{port="tcp_443"}` | Abgewehrte Pakete der letzten 24 Stunden nach Protokoll und Ziel-Port, Top 8 |
+| `opnsense_internet_blocked_by_rule{rule="<label>"}` | Abgewehrte Pakete der letzten 24 Stunden je protokollierter Sperrregel |
+
+Gezählt wird in vollen Stunden, „24 Stunden“ umfasst also die laufende und die 23 Stunden davor. Beim ersten Start füllt der Collector die Zähler aus den noch vorhandenen Tageslogs. Danach stehen sie in `state.json` (nur Zählwerte, keine Adressen) und werden nach einer Pause aus den Logs ergänzt. Pakete und Verbindungen sind nicht direkt vergleichbar: Ein Versuch erzeugt oft mehrere Pakete.
 
 Gesperrte Pakete aus dem Internet enthalten auch Nachzügler bereits geschlossener Verbindungen, die die Standard-Sperrregel als „state violation“ abfängt.
 

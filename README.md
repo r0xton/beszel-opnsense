@@ -6,16 +6,16 @@
 
 **Security metrics of your OPNsense firewall as charts in [Beszel](https://beszel.dev): access from the internet, origin by country, blocked packets, logins. Read-only, no extra port, no IP addresses in the metrics file.**
 
-![Version](https://img.shields.io/badge/version-0.1.0-5b8def?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.2.0-5b8def?style=flat-square)
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.9-3776ab?style=flat-square&logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-none%20(stdlib)-3fbfa0?style=flat-square)
 ![OPNsense](https://img.shields.io/badge/OPNsense-26.7-d94f00?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-12%20passed-3fbf7f?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-17%20passed-3fbf7f?style=flat-square)
 ![Beszel](https://img.shields.io/badge/Beszel-Custom%20Metrics%20(PR%20%232562)-e0a33a?style=flat-square)
 
 <img src="docs/mockup.en.svg" alt="Mockup: four firewall line charts in the Beszel custom metrics style" width="100%">
 
-<sub>Mockup with sample data in the style of the custom charts from PR #2562: 4 of the 8 charts, with the titles and legends the collector writes with <code>--lang en</code> (<code>--lang de</code> for German). Interface and rule names come from your firewall; the ones shown are OPNsense defaults and an example. Requires a Beszel build with custom metrics (see <a href="#2-beszel-agent-with-custom-metrics">section 2</a>).</sub>
+<sub>Mockup with sample data in the style of the custom charts from PR #2562: 4 of the 14 charts, with the titles and legends the collector writes with <code>--lang en</code> (<code>--lang de</code> for German). Interface and rule names come from your firewall; the ones shown are OPNsense defaults and an example. Requires a Beszel build with custom metrics (see <a href="#2-beszel-agent-with-custom-metrics">section 2</a>).</sub>
 
 </div>
 
@@ -62,12 +62,13 @@
 > [!NOTE]
 > As of 2026-12-13: stable Beszel version 0.21.2. The custom metrics PR [henrygd/beszel#2562](https://github.com/henrygd/beszel/pull/2562) is still open. Metrics can already be collected; **charts require a compatible agent AND hub.** This package contains no Beszel binaries.
 
-- 12 Python tests with simulated data pass on Python 3.9 and 3.13; a 13th compares the GeoIP reader with the `maxminddb` library on the real database (set `TEST_MMDB`).
+- 17 Python tests with simulated data; an 18th compares the GeoIP reader with the `maxminddb` library on the real database (set `TEST_MMDB`).
 - Tested end-to-end on 2026-12-13 on OPNsense 26.7.11p1 (FreeBSD 15.1, Python 3.13): collector → agent of PR #2562 (commit 9e25d0f) compiled for FreeBSD → hub of the same build.
 
 <details>
 <summary><b>Changes per version</b></summary>
 
+- **v0.2.0:** Sums for 24 hours, 7 days and since counting began that survive restarts; blocked packets from the internet by country, destination port and rule; known sources counted separately (`--known-alias`).
 - **v0.1.0:** First version.
 
 </details>
@@ -121,6 +122,8 @@ Options go into `beszel_opnsense_args` in `/etc/rc.conf.d/beszel_opnsense`:
 | `--lang en\|de` | `en` | Language of chart titles and legends |
 | `--window N` | `15` | Window for event counts, minutes |
 | `--interval N` | `30` | Seconds between cycles |
+| `--known-alias NAME` | – | OPNsense alias whose addresses count as known sources, e.g. your own connection; repeatable |
+| `--state PATH` | `/var/db/beszel-opnsense/state.json` | File with the hourly counts behind the sums |
 
 Run once by hand, without the service: `python3 -I -B /usr/local/libexec/beszel-opnsense/beszel-opnsense.py --once --output /tmp/m.prom --agent-config /tmp/a.yml`. Errors go to the system log (tag `beszel_opnsense`).
 
@@ -187,6 +190,17 @@ Event counts are gauges over a sliding window (default 15 minutes), so they do n
 | `opnsense_pf_states` | Current entries of the pf state table |
 | `opnsense_pf_state_mismatch_total` | Packets that did not match their state (charted as increase per interval) |
 | `opnsense_log_skipped_bytes_total` | Log bytes skipped by the flood guard (see [section 6](#6-security)) |
+
+**Sums (since v0.2.0)**, only traffic from public addresses on the WAN side:
+
+| Metric | Meaning |
+|---|---|
+| `opnsense_internet_24h{kind="…"}`, `opnsense_internet_7d`, `opnsense_internet_all` | Blocked packets (`blocked`) and new connections let through from other (`passed`) and known sources (`passed_known`) |
+| `opnsense_internet_blocked_by_country{country="US"}` | Blocked packets of the last 24 hours by country, top 10 |
+| `opnsense_internet_blocked_by_port{port="tcp_443"}` | Blocked packets of the last 24 hours by protocol and destination port, top 8 |
+| `opnsense_internet_blocked_by_rule{rule="<label>"}` | Blocked packets of the last 24 hours per logged block rule |
+
+Counting uses full hours, so "24 hours" is the current hour and the 23 before it. On the first start the collector fills the counts from the daily logs still on disk. After that they are kept in `state.json` (counts only, no addresses) and caught up from the logs after a pause. Packets and connections are not directly comparable: one attempt often causes several packets.
 
 Blocked packets from the internet include late packets of connections that were already closed, which the default deny rule catches as "state violation".
 

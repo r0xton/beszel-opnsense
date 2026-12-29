@@ -7,6 +7,9 @@ Prometheus text file that the Beszel agent reads (PR henrygd/beszel#2562).
 It also keeps the agent's chart config (display names for rules, zones and
 countries) up to date.
 
+Hourly counts are kept in a state file, so the 24 h, 7 day and overall sums survive
+restarts; on the first start they are filled from the daily logs still on disk.
+
 Only counts are written: no IP addresses, no user names. The collector never
 changes the firewall and opens no network connection.
 """
@@ -26,11 +29,12 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 
-VERSION = '0.1.0'
+VERSION = '0.2.0'
 
 STATE_DIR = Path('/var/db/beszel-opnsense')
 METRICS_PATH = STATE_DIR / 'metrics.prom'
 AGENT_CONFIG_PATH = STATE_DIR / 'agent-config.yml'
+STATE_PATH = STATE_DIR / 'state.json'
 GEOIP_DB = STATE_DIR / 'geoip' / 'dbip-country-lite.mmdb'
 FILTER_LOG = Path('/var/log/filter/latest.log')
 AUDIT_LOG = Path('/var/log/audit/latest.log')
@@ -48,6 +52,12 @@ MAX_RULES = 24           # block rules charted
 GEOIP_TOP = 10
 PORT_TOP = 8
 PFCTL_TIMEOUT = 10
+HOURS_KEPT = 7 * 24      # hourly buckets kept for the sums
+MAX_KEYS = 256           # countries/ports/rules per hourly bucket; the rest is "other"
+MAX_CATCHUP_BYTES = 256 << 20    # per daily log when catching up after a start
+STATE_INTERVAL = 300     # seconds between writes of the state file
+KNOWN_INTERVAL = 600     # seconds between reads of the known-source tables
+MAX_KNOWN = 10_000       # networks read per known-source table
 
 AUTH_SERVICES = ('webgui', 'sshd', 'login')
 # Common ports get display names; others show as their series key.
@@ -75,6 +85,16 @@ TEXT = {
         'rules': ('Firewall – blocked packets per rule', 'Last {w} min, logged block rules'),
         'ports': ('Firewall – blocked from internal networks',
                   'Last {w} min, by destination port: packets from networks behind the firewall that a rule stopped'),
+        'sum_24h': 'Firewall – internet, last 24 hours',
+        'sum_7d': 'Firewall – internet, last 7 days',
+        'sum_all': 'Firewall – internet, since counting began',
+        'sum': 'Sums: blocked packets and new connections let through (packets and connections are not directly comparable)',
+        'sum_blocked': 'Blocked packets', 'sum_passed': 'Let through: other sources',
+        'sum_passed_known': 'Let through: known sources',
+        'blocked_countries': ('Firewall – blocked from the internet by country',
+                              'Packets of the last 24 hours, top {n}. IP Geolocation by DB-IP (CC BY 4.0)'),
+        'blocked_ports': ('Firewall – blocked from the internet by port', 'Packets of the last 24 hours, by destination port'),
+        'blocked_rules': ('Firewall – blocked from the internet per rule', 'Packets of the last 24 hours, logged block rules'),
         'auth': ('Firewall – logins', 'Last {w} min, from the audit log'),
         'auth_ok': '{s}: successful', 'auth_fail': '{s}: failed',
         'pf': ('Firewall – pf state table', 'Current states; packets that did not match their state'),
@@ -97,6 +117,16 @@ TEXT = {
         'rules': ('Firewall – Gesperrte Pakete je Regel', 'Letzte {w} Min., protokollierte Sperrregeln'),
         'ports': ('Firewall – Gesperrt aus internen Netzen',
                   'Letzte {w} Min., nach Ziel-Port: Pakete aus Netzen hinter der Firewall, die eine Regel gestoppt hat'),
+        'sum_24h': 'Firewall – Internet, letzte 24 Stunden',
+        'sum_7d': 'Firewall – Internet, letzte 7 Tage',
+        'sum_all': 'Firewall – Internet, seit Beginn der Zählung',
+        'sum': 'Summen: abgewehrte Pakete und durchgelassene neue Verbindungen (Pakete und Verbindungen sind nicht direkt vergleichbar)',
+        'sum_blocked': 'Abgewehrte Pakete', 'sum_passed': 'Durchgelassen: fremde Quellen',
+        'sum_passed_known': 'Durchgelassen: bekannte Quellen',
+        'blocked_countries': ('Firewall – Abgewehrt aus dem Internet nach Land',
+                              'Pakete der letzten 24 Stunden, Top {n}. IP Geolocation by DB-IP (CC BY 4.0)'),
+        'blocked_ports': ('Firewall – Abgewehrt aus dem Internet nach Ziel-Port', 'Pakete der letzten 24 Stunden'),
+        'blocked_rules': ('Firewall – Abgewehrt aus dem Internet je Regel', 'Pakete der letzten 24 Stunden, protokollierte Sperrregeln'),
         'auth': ('Firewall – Anmeldungen', 'Letzte {w} Min., aus dem Audit-Log'),
         'auth_ok': '{s}: erfolgreich', 'auth_fail': '{s}: fehlgeschlagen',
         'pf': ('Firewall – pf-Zustandstabelle', 'Aktuelle Verbindungen; Pakete, die zu keiner Verbindung passten'),
@@ -107,6 +137,7 @@ TEXT = {
 }
 
 LOG_LINE = re.compile(r'^<\d{1,3}>1 (\S{19,35}) \S+ (\S+) \d+ - \[[^\]]*\] (.*)$')
+TABLE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,31}$')
 RID = re.compile(r'^[0-9a-f]{32}$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 IFNAME = re.compile(r'^[a-z][a-z0-9_.]{0,15}$')
 RULE_LINE = re.compile(r'^\s*block\b.*\blog\b.*\blabel "([0-9a-f-]{32,36})"\s*#\s*(.*)$')
@@ -560,10 +591,113 @@ def inbound_states(text):
     return count
 
 
+# --- sums --------------------------------------------------------------------
+
+class Tally:
+    """Hourly counts of internet traffic and overall totals, kept across restarts."""
+
+    KINDS = ('blocked', 'passed', 'passed_known')
+    GROUPS = ('country', 'port', 'rule')     # blocked packets only
+
+    def __init__(self):
+        self.until = 0.0     # newest log time counted so far
+        self.total = dict.fromkeys(self.KINDS, 0)
+        self.hours = {}      # hour number -> {kind: n, group: {key: n}}
+
+    def add(self, ts, kind, **groups):
+        self.until = max(self.until, ts)
+        self.total[kind] += 1
+        hour = int(ts // 3600)
+        bucket = self.hours.setdefault(hour, {})
+        bucket[kind] = bucket.get(kind, 0) + 1
+        for group, key in groups.items():
+            if key is None:
+                continue
+            counts = bucket.setdefault(group, {})
+            if key not in counts and len(counts) >= MAX_KEYS:
+                key = 'other'
+            counts[key] = counts.get(key, 0) + 1
+
+    def expire(self, now):
+        limit = int(now // 3600) - HOURS_KEPT
+        for hour in [h for h in self.hours if h <= limit]:
+            del self.hours[hour]
+
+    def _recent(self, now, hours):
+        first = int(now // 3600) - hours
+        return [b for h, b in self.hours.items() if h > first]
+
+    def sums(self, now, hours):
+        recent = self._recent(now, hours)
+        return {k: sum(b.get(k, 0) for b in recent) for k in self.KINDS}
+
+    def group(self, now, hours, name):
+        counts = collections.Counter()
+        for b in self._recent(now, hours):
+            counts.update(b.get(name, {}))
+        return counts
+
+    def dump(self):
+        return json.dumps({'version': 1, 'until': self.until, 'total': self.total,
+                           'hours': {str(h): b for h, b in sorted(self.hours.items())}}, separators=(',', ':')) + '\n'
+
+    @classmethod
+    def load(cls, path):
+        """Read the state file; raises ValueError if it is damaged."""
+        def count(n):
+            if type(n) is not int or n < 0:
+                raise ValueError('bad count')
+            return n
+        tally = cls()
+        try:
+            data = json.loads(Path(path).read_text(encoding='utf-8'))
+            if data['version'] != 1:
+                raise ValueError('unknown version')
+            tally.until = float(data['until'])
+            tally.total = {k: count(data['total'][k]) for k in cls.KINDS}
+            for hour, b in data['hours'].items():
+                bucket = {k: count(b[k]) for k in cls.KINDS if k in b}
+                for g in cls.GROUPS:
+                    if g in b:
+                        # Keys end up as metric labels: accept only what add() can have written.
+                        bucket[g] = {k: count(n) for k, n in b[g].items() if re.fullmatch(r'[A-Za-z0-9_-]{1,40}', k)}
+                tally.hours[int(hour)] = bucket
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError(f'damaged state file: {exc!r}') from exc
+        return tally
+
+
+def known_networks(tables):
+    """Networks of the pf tables (OPNsense aliases) whose sources count as known."""
+    nets = []
+    for table in tables:
+        try:
+            out = run([PFCTL, '-t', table, '-T', 'show'])
+        except subprocess.SubprocessError as exc:
+            print(f'Cannot read alias {table}: {exc}', file=sys.stderr)
+            continue
+        for token in out.split()[:MAX_KNOWN]:
+            try:
+                nets.append(ipaddress.ip_network(token, strict=False))
+            except ValueError:
+                pass   # e.g. negated entries
+    return nets
+
+
+def top(counts, limit):
+    """The largest entries, the rest summed as "other"."""
+    ranked = sorted((k for k in counts if k != 'other'), key=lambda k: (-counts[k], k))
+    result = {k: counts[k] for k in ranked[:limit]}
+    rest = counts.get('other', 0) + sum(counts[k] for k in ranked[limit:])
+    if rest:
+        result['other'] = rest
+    return result
+
+
 # --- collector ---------------------------------------------------------------
 
 class Collector:
-    def __init__(self, lang='de', window=WINDOW, geoip_path=GEOIP_DB):
+    def __init__(self, lang='de', window=WINDOW, geoip_path=GEOIP_DB, known=(), state_path=None):
         self.lang = lang
         self.t = TEXT[lang]
         self.window = window
@@ -579,6 +713,14 @@ class Collector:
         self.reader = None
         self._geoip_mtime = None
         self.countries = {}
+        self.known_tables = tuple(known)
+        self.known = []
+        self._known_read = None
+        self.state_path = state_path
+        self.tally = None        # loaded with the first logs
+        self._counted_until = 0.0
+        self._state_saved = None
+        self.read_only = False
 
     def close(self):
         self.filter_log.close()
@@ -621,28 +763,100 @@ class Collector:
             changed = True
         return changed
 
+    def refresh_known(self):
+        now = time.monotonic()
+        if self.known_tables and (self._known_read is None or now - self._known_read >= KNOWN_INTERVAL):
+            self._known_read = now
+            self.known = known_networks(self.known_tables)
+
+    def _classify(self, line):
+        """Return (kind, event) for a line that counts, else None."""
+        e = parse_filter_line(line)
+        if e is None or e[3] != 'in':
+            return None
+        ts, device, action, _, rid, proto, src, dst, dport = e
+        if action == 'pass':
+            if device in self.interfaces.wan_devices and src.is_global:
+                return 'inbound', (ts, src, dport)
+            return None
+        if self.interfaces.is_noise(dst):
+            return None
+        zone = self.interfaces.zone(device, src)
+        if zone is None:
+            return None
+        return 'blocked', (ts, zone, self.rule_alias.get(rid), f'{proto}_{dport}' if dport is not None else proto, src)
+
+    def _count(self, kind, event):
+        """Add an event from the internet to the hourly sums."""
+        ts = event[0]
+        if kind == 'inbound':
+            known = any(event[1] in net for net in self.known)
+            self.tally.add(ts, 'passed_known' if known else 'passed')
+        elif event[1] == 'internet':
+            _, _, rule, port, src = event
+            country = country_of(self.reader, src) if self.reader is not None else 'unknown'
+            self.tally.add(ts, 'blocked', country=country, port=port, rule=rule)
+
+    def _start_tally(self):
+        """Load the saved sums and count what the daily logs gained since then."""
+        self.tally = Tally()
+        if self.state_path is not None:
+            try:
+                self.tally = Tally.load(self.state_path)
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as exc:
+                print(f'Sums start again from the logs: {exc}', file=sys.stderr)
+        since = self.tally.until
+        # The daily files, plus latest.log in case it is not a link to one of them.
+        files = {}
+        for path in [*FILTER_LOG.parent.glob('filter_*.log'), FILTER_LOG]:
+            try:
+                real = path.resolve(strict=True)
+                files[real] = os.stat(real).st_mtime
+            except OSError:
+                continue
+        for path, mtime in sorted(files.items(), key=lambda f: f[1]):
+            if mtime < since:
+                continue
+            with open(path, 'rb') as f:
+                size = os.fstat(f.fileno()).st_size
+                if size > MAX_CATCHUP_BYTES:
+                    f.seek(size - MAX_CATCHUP_BYTES)
+                    f.readline()
+                for raw in f:
+                    if len(raw) > MAX_LINE or b',in,' not in raw or not raw.endswith(b'\n'):
+                        continue
+                    found = self._classify(raw.decode('utf-8', 'replace').rstrip('\n'))
+                    if found and found[1][0] > since:
+                        self._count(*found)
+        self._counted_until = self.tally.until
+
+    def save_state(self, force=False):
+        now = time.monotonic()
+        if self.read_only or self.state_path is None or self.tally is None:
+            return
+        if force or self._state_saved is None or now - self._state_saved >= STATE_INTERVAL:
+            publish(self.state_path, self.tally.dump())
+            self._state_saved = now
+
     def read_logs(self):
-        ifs = self.interfaces
+        if self.tally is None:
+            self._start_tally()
         for line in self.filter_log.lines():
-            e = parse_filter_line(line)
-            if e is None:
+            found = self._classify(line)
+            if found is None:
                 continue
-            ts, device, action, direction, rid, proto, src, dst, dport = e
-            if direction != 'in':
-                continue
-            if action == 'pass':
-                if device in ifs.wan_devices and src.is_global:
-                    self.inbound.append((ts, src, dport))
-                continue
-            if ifs.is_noise(dst):
-                continue
-            zone = ifs.zone(device, src)
-            if zone is None:
-                continue
-            portkey = None
-            if zone not in ('internet', 'wan_local'):
-                portkey = f'{proto}_{dport}' if dport is not None else proto
-            self.blocked.append((ts, zone, self.rule_alias.get(rid), portkey))
+            kind, event = found
+            # The first read overlaps with what _start_tally has counted.
+            if event[0] > self._counted_until:
+                self._count(kind, event)
+            if kind == 'inbound':
+                self.inbound.append(event)
+            else:
+                ts, zone, rule, port, _ = event
+                self.blocked.append((ts, zone, rule, None if zone in ('internet', 'wan_local') else port))
+        self._counted_until = 0.0
         for line in self.audit_log.lines():
             e = parse_audit_line(line)
             if e is not None:
@@ -657,13 +871,17 @@ class Collector:
     def collect(self, now=None):
         now = time.time() if now is None else now
         self.refresh_config()
+        self.refresh_known()
         self.read_logs()
         self._expire(now)
+        self.tally.expire(now)
+        self.save_state()
         states, mismatch = pf_info(run([PFCTL, '-si']))
         active = inbound_states(run([PFCTL, '-ss']))
-        return self.render(states, mismatch, active)
+        return self.render(states, mismatch, active, now)
 
-    def render(self, states, mismatch, active):
+    def render(self, states, mismatch, active, now=None):
+        now = time.time() if now is None else now
         lines = health(True)
         lines += metric('opnsense_geoip_available', 'gauge', 'Whether the GeoIP country database is loaded.',
                         [f'opnsense_geoip_available {int(self.reader is not None)}'])
@@ -695,6 +913,21 @@ class Collector:
         lines += metric('opnsense_blocked_internal_by_port', 'gauge',
                         'Packets from internal networks blocked in the window, by protocol and destination port.',
                         samples or ['opnsense_blocked_internal_by_port{port="none"} 0'])
+        for name, text, sums in (
+                ('24h', 'in the last 24 hours', self.tally.sums(now, 24)),
+                ('7d', 'in the last 7 days', self.tally.sums(now, 7 * 24)),
+                ('all', 'since counting began', self.tally.total)):
+            lines += metric(f'opnsense_internet_{name}', 'gauge',
+                            f'Blocked packets and passed connections from public addresses {text}.',
+                            [f'opnsense_internet_{name}{{kind="{k}"}} {sums[k]}' for k in Tally.KINDS])
+        for group, limit in (('country', GEOIP_TOP), ('port', PORT_TOP), ('rule', MAX_RULES)):
+            if group == 'country' and self.reader is None:
+                continue
+            counts = top(self.tally.group(now, 24, group), limit)
+            if counts:
+                name = f'opnsense_internet_blocked_by_{group}'
+                lines += metric(name, 'gauge', f'Blocked packets from public addresses in the last 24 hours, by {group}.',
+                                [f'{name}{{{group}="{k}"}} {n}' for k, n in counts.items()])
         auth = collections.Counter((s, ok) for _, s, ok in self.auth)
         lines += metric('opnsense_auth', 'gauge', 'Logins in the window by service and result.',
                         [f'opnsense_auth{{service="{s}",result="{"ok" if ok else "failed"}"}} {auth.get((s, ok), 0)}'
@@ -725,6 +958,16 @@ class Collector:
             (['opnsense_inbound_sources_by_country'], t['countries'], None,
              {series_key('opnsense_inbound_sources_by_country', c): n for c, n in sorted(
                  {**self.countries, 'other': t['other'], 'unknown': t['unknown']}.items())}),
+            *(([f'opnsense_internet_{p}'], (t[f'sum_{p}'], t['sum']), None,
+               {series_key(f'opnsense_internet_{p}', k): t[f'sum_{k}'] for k in Tally.KINDS})
+              for p in ('24h', '7d', 'all')),
+            (['opnsense_internet_blocked_by_country'], t['blocked_countries'], None,
+             {series_key('opnsense_internet_blocked_by_country', c): n for c, n in sorted(
+                 {**self.countries, 'other': t['other'], 'unknown': t['unknown']}.items())}),
+            (['opnsense_internet_blocked_by_port'], t['blocked_ports'], None,
+             port_names(t, 'opnsense_internet_blocked_by_port')),
+            (['opnsense_internet_blocked_by_rule'], t['blocked_rules'], None,
+             {series_key('opnsense_internet_blocked_by_rule', r): d for r, d in self.rules.items()}),
             (['opnsense_blocked_packets'], t['zones'], None,
              {series_key('opnsense_blocked_packets', z): n for z, n in
               [('internet', t['zone_internet']), ('wan_local', t['zone_wan_local']),
@@ -741,7 +984,7 @@ class Collector:
         ]
         out = [f'# Generated by beszel-opnsense {VERSION}; rewritten when rules, interfaces or GeoIP change.',
                '# Beszel custom metrics (PR henrygd/beszel#2562).', 'metrics:',
-               '  max_series: 96', '  sources:']
+               '  max_series: 192', '  sources:']
         for names, (title, description), counters, display in charts:
             out += [f'    - path: {q(str(metrics_path))}', '      max_age: 120s',
                     f'      include: [{", ".join(names)}]']
@@ -761,15 +1004,15 @@ def health(ok):
                   [f'opnsense_collection_success {int(ok)}'])
 
 
-def port_names(t):
+def port_names(t, metric_name='opnsense_blocked_internal_by_port'):
     names = {}
     for proto, ports in NAMED_PORTS.items():
         for port in ports:
-            names[series_key('opnsense_blocked_internal_by_port', f'{proto}_{port}')] = f'{proto.upper()} {port}'
+            names[series_key(metric_name, f'{proto}_{port}')] = f'{proto.upper()} {port}'
     for proto in ('icmp', 'ipv6-icmp', 'igmp', 'gre', 'esp'):
-        names[series_key('opnsense_blocked_internal_by_port', proto)] = proto.upper()
-    names['opnsense_blocked_internal_by_port_other'] = t['other_ports']
-    names['opnsense_blocked_internal_by_port_none'] = '–'
+        names[series_key(metric_name, proto)] = proto.upper()
+    names[f'{metric_name}_other'] = t['other_ports']
+    names[f'{metric_name}_none'] = '–'
     return names
 
 
@@ -819,7 +1062,8 @@ def check_geoip(path):
 
 
 def daemon(args):
-    collector = Collector(args.lang, args.window * 60, args.geoip_db)
+    collector = Collector(args.lang, args.window * 60, args.geoip_db, args.known_alias, args.state)
+    collector.read_only = args.once
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
     last_config = None
@@ -840,9 +1084,13 @@ def daemon(args):
         except OSError as exc:
             print(f'Cannot publish metrics: {exc}', file=sys.stderr)
         if args.once:
-            return 0
+            return 0   # a test run leaves the state file alone
         while not stop and time.monotonic() - started < args.interval:
             time.sleep(1)
+    try:
+        collector.save_state(force=True)
+    except OSError as exc:
+        print(f'Cannot save sums: {exc}', file=sys.stderr)
     return 0
 
 
@@ -852,6 +1100,9 @@ def main(argv=None):
     parser.add_argument('--agent-config', type=Path, default=AGENT_CONFIG_PATH,
                         help='Beszel agent config.yml to keep up to date (point the agent\'s CONFIG here)')
     parser.add_argument('--geoip-db', type=Path, default=GEOIP_DB, help='DB-IP/MaxMind country database (.mmdb)')
+    parser.add_argument('--state', type=Path, default=STATE_PATH, help='File that keeps the sums across restarts')
+    parser.add_argument('--known-alias', action='append', default=[], metavar='ALIAS',
+                        help='OPNsense alias whose addresses count as known sources (repeatable)')
     parser.add_argument('--lang', choices=sorted(TEXT), default='en', help='Language of chart titles and names')
     parser.add_argument('--window', type=int, default=WINDOW // 60, help='Window for event counts, minutes')
     parser.add_argument('--interval', type=int, default=INTERVAL, help='Seconds between cycles')
@@ -863,6 +1114,8 @@ def main(argv=None):
         return check_geoip(args.check_geoip)
     if not 1 <= args.window <= 1440 or not 5 <= args.interval <= 3600:
         parser.error('window must be 1-1440 minutes, interval 5-3600 seconds')
+    if not all(TABLE.match(a) for a in args.known_alias):
+        parser.error('invalid alias name')
     os.umask(0o022)
     return daemon(args)
 

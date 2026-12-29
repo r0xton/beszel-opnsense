@@ -4,12 +4,15 @@
 Public addresses are well-known public DNS resolvers (the collector only counts
 global addresses as internet sources); the rest are documentation or private ranges.
 """
+import contextlib
 import importlib.util
+import io
 import ipaddress
 import os
 from pathlib import Path
 import tempfile
 import unittest
+import unittest.mock
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('bo', HERE / 'beszel-opnsense.py')
@@ -207,6 +210,84 @@ class MmdbTests(unittest.TestCase):
             self.assertEqual(r.get(ip), ref.get(ip), ip)
 
 
+class TallyTests(unittest.TestCase):
+    NOW = 1797152400.0   # shortly after the sample log lines
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        d = self.dir = Path(self.tmp.name)
+        (d / 'config.xml').write_text(CONFIG_XML)
+        (d / 'rules.debug').write_text(RULES)
+        (d / 'audit.log').write_text('')
+        (d / 'filter_20261212.log').write_text(BLOCK_INET.replace('12-13T', '12-12T') + '\n')
+        (d / 'filter_20261213.log').write_text(PASS_IN + '\n' + BLOCK_INET + '\n' + BLOCK_MDNS + '\n')
+        (d / 'latest.log').symlink_to(d / 'filter_20261213.log')
+        saved = {k: getattr(bo, k) for k in ('CONFIG_XML', 'RULES_DEBUG', 'FILTER_LOG', 'AUDIT_LOG')}
+        self.addCleanup(lambda: [setattr(bo, k, v) for k, v in saved.items()])
+        bo.CONFIG_XML, bo.RULES_DEBUG = d / 'config.xml', d / 'rules.debug'
+        bo.FILTER_LOG, bo.AUDIT_LOG = d / 'latest.log', d / 'audit.log'
+
+    def collector(self):
+        c = bo.Collector('en', geoip_path=self.dir / 'missing.mmdb', state_path=self.dir / 'state.json')
+        self.addCleanup(c.close)
+        c.refresh_config()
+        return c
+
+    def append(self, line):
+        with open(self.dir / 'filter_20261213.log', 'a') as f:
+            f.write(line + '\n')
+
+    def test_backfill_restart_and_no_double_counting(self):
+        c = self.collector()
+        c.read_logs()
+        self.assertEqual(c.tally.total, {'blocked': 2, 'passed': 1, 'passed_known': 0})
+        self.assertEqual(c.tally.sums(self.NOW, 24)['blocked'], 1)
+        self.assertEqual(c.tally.sums(self.NOW, 168)['blocked'], 2)
+        self.assertEqual(c.tally.group(self.NOW, 24, 'port'), {'tcp_80': 1})
+        self.append(BLOCK_INET)      # same second as before, but a new line
+        c.read_logs()
+        self.assertEqual(c.tally.total['blocked'], 3)
+        c.save_state(force=True)
+        self.append(BLOCK_INET.replace('08:58:42', '08:59:00'))    # while the collector is down
+        c = self.collector()
+        c.read_logs()
+        self.assertEqual(c.tally.total, {'blocked': 4, 'passed': 1, 'passed_known': 0})
+        text = (self.dir / 'state.json').read_text()
+        for addr in ('8.8.8.8', '9.9.9.9', '10.20.30'):
+            self.assertNotIn(addr, text)
+
+    def test_known_sources(self):
+        c = self.collector()
+        c.known = [ipaddress.ip_network('9.9.9.0/24')]
+        c.read_logs()
+        self.assertEqual((c.tally.total['passed'], c.tally.total['passed_known']), (0, 1))
+
+    def test_damaged_state_is_rebuilt(self):
+        for text in ('', '[]', '{"version":1}', '{"version":1,"until":0,"total":{"blocked":-1,"passed":0,"passed_known":0},"hours":{}}'):
+            (self.dir / 'state.json').write_text(text)
+            c = self.collector()
+            with contextlib.redirect_stderr(io.StringIO()):
+                c.read_logs()
+            self.assertEqual(c.tally.total['blocked'], 2, text)
+
+    def test_expire_and_key_limit(self):
+        t = bo.Tally()
+        for port in range(bo.MAX_KEYS + 5):
+            t.add(self.NOW, 'blocked', port=f'tcp_{port}')
+        self.assertEqual(t.group(self.NOW, 24, 'port')['other'], 5)
+        t.expire(self.NOW + 8 * 86400)
+        self.assertEqual((t.hours, t.total['blocked']), ({}, bo.MAX_KEYS + 5))
+        self.assertEqual(bo.top({'a': 3, 'b': 2, 'c': 1, 'other': 4}, 1), {'a': 3, 'other': 7})
+
+    def test_once_leaves_state_alone(self):
+        with unittest.mock.patch.object(bo, 'run', return_value='current entries 1\nstate-mismatch 2\n'):
+            bo.main(['--once', '--output', str(self.dir / 'm.prom'), '--agent-config', str(self.dir / 'a.yml'),
+                     '--state', str(self.dir / 'state.json'), '--geoip-db', str(self.dir / 'none')])
+        self.assertIn('opnsense_collection_success 1\n', (self.dir / 'm.prom').read_text())
+        self.assertFalse((self.dir / 'state.json').exists())
+
+
 class CollectorTests(unittest.TestCase):
     def test_counts_and_no_addresses_in_output(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -237,6 +318,10 @@ class CollectorTests(unittest.TestCase):
         self.assertIn('opnsense_blocked_internal_by_port{port="tcp_25"} 1\n', out)
         self.assertIn('opnsense_blocked_by_rule{rule="7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d"} 1\n', out)
         self.assertIn('opnsense_auth{service="webgui",result="failed"} 1\n', out)
+        self.assertIn('opnsense_internet_all{kind="blocked"} 2\n', out)
+        self.assertIn('opnsense_internet_all{kind="passed"} 2\n', out)
+        self.assertIn('"opnsense_internet_24h_passed_known": "Let through: known sources"', config)
+        self.assertIn('"opnsense_internet_blocked_by_port_tcp_443": "TCP 443"', config)
         self.assertIn('opnsense_geoip_available 0\n', out)
         for addr in ('9.9.9.9', '8.8.8.8', '2001:4860', '198.51.100', '192.168.1', '10.20.30', '2001:db8', 'root'):
             self.assertNotIn(addr, out)
